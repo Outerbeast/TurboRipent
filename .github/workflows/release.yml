@@ -49,9 +49,6 @@ jobs:
       - name: Build
         run: bash build.sh
       
-      - name: Bundle scripts
-        run: zip -j TurboRipent-Scripts.zip scripts/*.rhai
-      
       - name: Upload Release
         uses: softprops/action-gh-release@v1
         with:
@@ -59,7 +56,6 @@ jobs:
             TurboRipent
             install.sh
             TurboRipent.ico
-            TurboRipent-Scripts.zip
             *.sha256.txt
           draft: true
           generate_release_notes: true
