@@ -1,6 +1,6 @@
 /*
-	TurboRipent - TUI Frontend for Ripent
-	Version 2.1.0
+	TurboRipent - Entity ripping tool for GoldSrc BSPs
+	Version 2.2.0
 
 Copyright (C) 2025 Outerbeast
 This program is free software: you can redistribute it and/or modify
@@ -27,64 +27,66 @@ use std::
     path::PathBuf
 };
 
-use crate::prelude::*;
-
-pub(crate) struct EntityReport
+use crate::
 {
-    pub(crate) path: PathBuf,
-    pub(crate) total_entities: usize,
-    pub(crate) point_entities: usize,
-    pub(crate) brush_entities: usize,
-    pub(crate) total_brush_models: usize,
-    pub(crate) unused_model_indices: Vec<usize>
+    bsp::ent::entity_text, 
+    prelude::*
+};
+
+pub struct EntityReport
+{
+    pub path: PathBuf,
+    pub bspver: &'static str,
+    pub total_entities: usize,
+    pub point_entities: usize,
+    pub brush_entities: usize,
+    pub total_brush_models: usize,
+    pub unused_model_indices: Box<[usize]>
 }
 
-impl EntityReport
+impl From<&MapBinary> for EntityReport
 {
-    pub(crate) fn generate(bsp: &BspFile) -> Self
+    fn from(bsp: &MapBinary) -> Self
     {
-        let ent_data = bsp.slice_lump( LumpIdx::Entities );
-        let model_count = bsp.slice_lump( LumpIdx::Models ).len() / 64;
+        let ent_data = bsp.lump( LumpType::Entities )
+            .expect( "Every supported format carries an entity lump" );
+        let model_count = bsp
+            .lump( LumpType::Models )
+            .expect( "Every supported format carries a model lump" )
+            .len() / bsp.model_record_size();
         
-        let all_ents =
-        if let Some( &0 ) = ent_data.last()
-        {
-            &ent_data[..ent_data.len() - 1]
-        }
-        else
-        {
-            ent_data
-        };
-
-        let all_ents = str::from_utf8( all_ents ).unwrap_or( "" );
-        let entities = EntityDictionary::from_ent_txt( all_ents );
-
+        let all_ents = String::from_utf8_lossy( entity_text( ent_data ) );
+        let entities = EntityDictionary::from_ent_txt( &all_ents );
         let mut point = 0;
         let mut brush = 0;
-        let mut referenced = vec![false; model_count];
-        referenced[0] = true;// Worldspawn HAS to exist
+        let mut referenced = vec![false; model_count].into_boxed_slice();
 
+        if let Some( worldspawn ) = referenced.first_mut()
+        {   // Worldspawn HAS to exist, but a short or empty Models lump gives model_count 0
+            *worldspawn = true;
+        }
+        
         for ent in &entities
         {
-            if ent.get_model_index().is_some()
+            if let Some( idx ) = ent.get_model_index()
             {
                 brush += 1;
+
+                if idx < model_count
+                {
+                    referenced[idx] = true;
+                }
             }
             else
             {
                 point += 1;
-            }
-
-            if let Some( idx ) = ent.get_model_index()
-            && idx < model_count
-            {
-                referenced[idx] = true;
             }
         }
 
         Self
         {
             path: bsp.path.clone(),
+            bspver: bsp.version(),
             total_entities: entities.len(),
             point_entities: point,
             brush_entities: brush,
@@ -99,6 +101,7 @@ impl Display for EntityReport
     fn fmt(&self, f: &mut Formatter<'_>) -> Result
     {
         writeln!( f, "  File: {:?}", self.path )?;
+        writeln!( f, "  BSP Version: {}", self.bspver )?;
         writeln!( f )?;
         writeln!( f, "  Point entities:         {:>5}", self.point_entities )?;
         writeln!( f, "  Brush entities:         {:>5}", self.brush_entities )?;

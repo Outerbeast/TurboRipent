@@ -1,6 +1,6 @@
 /*
-	TurboRipent - TUI Frontend for Ripent
-	Version 2.1.0
+	TurboRipent - Entity ripping tool for GoldSrc BSPs
+	Version 2.2.0
 
 Copyright (C) 2025 Outerbeast
 This program is free software: you can redistribute it and/or modify
@@ -16,27 +16,25 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
-// Commonly shared crate-wide items, imported via `use crate::prelude::*;`
-pub(crate) use crate::
+//! Crate-wide convenience prelude, imported via `use crate::prelude::*;`.
+//!
+//! `EntityFileType::VARIANTS` and `Menu::VARIANTS` are read in `exec`, `editor`, `script` and
+//! `cli`, all of which import this prelude, so `VariantArray` has to be in scope there - importing
+//! it only where the enum is declared makes it visible inside `bsp::ent` alone. `utils` does not
+//! import the prelude and names `strum::VariantArray` directly.
+pub use strum::VariantArray;
+
+// Items re-exported at the crate root keep a single source of truth; the rest are reached via
+// their defining modules.
+pub use crate::
 {
     APPNAME,
-    bsp::
-    {
-        BspFile,
-        LumpIdx,
-        ent::
-        {
-            EntityDictionary,
-            ExtractTarget,
-            ImportSource,
-            EXT_BSP,
-            EXT_ENT,
-            EXT_POINT_ENT,
-            EXT_BRUSH_ENT
-        },
-        stats::EntityReport
-    },
-    cli::Menu,
-    clear_terminal,
+    MapBinary,
+    EntityFileType,
+    EntityDictionary,
+    ExtractTarget,
+    ImportSource,
+    Menu,
+    bsp::LumpType,
     utils::HasExtension
 };

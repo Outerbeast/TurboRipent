@@ -1,6 +1,6 @@
 /*
-	TurboRipent - TUI Frontend for Ripent
-	Version 2.0
+    TurboRipent - Entity ripping tool for GoldSrc BSPs
+    Version 2.2.0
 
 Copyright (C) 2025 Outerbeast
 This program is free software: you can redistribute it and/or modify
@@ -18,14 +18,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
 fn main() -> std::io::Result<()>
 {
-    const PRODUCT_NAME: &str = env!( "CARGO_PKG_NAME" );
-    let root = std::path::PathBuf::from( std::env::var_os( "CARGO_MANIFEST_DIR" )
-        .unwrap_or_default() );
+    // Referenced so Cargo treats the build-dependency as used; it exists to
+    // unify rhai's `metadata` feature with rhai-fs's build script (see Cargo.toml).
+    let _ = std::any::type_name::<rhai::Engine>();
 
     cfg_select!
     {
         windows =>
         {
+            const PRODUCT_NAME: &str = "TurboRipent";
+            let root = std::path::PathBuf::from( std::env::var_os( "CARGO_MANIFEST_DIR" ).unwrap_or_default());
             const AUTHOR: &str = env!( "CARGO_PKG_AUTHORS" );
             const VERSION: &str = env!( "CARGO_PKG_VERSION" );
             const DESCRIPTION: &str = env!( "CARGO_PKG_DESCRIPTION" );
@@ -41,7 +43,7 @@ fn main() -> std::io::Result<()>
                 .set( "CompanyName", AUTHOR )
                 .set( "LegalTrademarks", AUTHOR )
                 .set( "Comments", DESCRIPTION )
-                .set_icon( concat!( env!( "CARGO_PKG_NAME" ), ".ico" ) ) 
+                .set_icon( concat!( env!( "CARGO_PKG_NAME" ), ".ico" ) )
                 .set_manifest( include_str!( concat!( env!( "CARGO_PKG_NAME" ), ".manifest.xml" ) ) )
             .compile()?;
 
@@ -49,33 +51,6 @@ fn main() -> std::io::Result<()>
             std::fs::write( root.join( format!( "{PRODUCT_NAME}-Editor.cmd" ) ), cmd )
         }
 
-        unix =>
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let sh = format!(
-                "#!/bin/sh\n\
-                script_dir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
-                exec \"$script_dir/{PRODUCT_NAME}\" -edit \"$@\"\n" );
-
-            let editor_script = root.join( format!( "{PRODUCT_NAME}-Editor.sh" ) );
-            std::fs::write( &editor_script, sh )?;
-            let mut permissions = std::fs::metadata( &editor_script )?.permissions();
-            permissions.set_mode( 0o755 );
-            std::fs::set_permissions( &editor_script, permissions )?;
-
-            let desktop = format!(
-                "[Desktop Entry]\n\
-                Name={PRODUCT_NAME} Editor\n\
-                Comment=Edit BSP and ENT files\n\
-                Exec=\"{}\" %f\n\
-                Terminal=true\n\
-                Type=Application\n\
-                Categories=Utility;\n",
-                editor_script.display() );
-
-            std::fs::write( root.join( format!( "{PRODUCT_NAME}-Editor.desktop" ) ), desktop )
-        }
-
-    } 
+        _ => Ok(())
+    }
 }

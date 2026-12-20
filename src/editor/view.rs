@@ -1,6 +1,6 @@
 /*
-	TurboRipent - TUI Frontend for Ripent
-	Version 2.1.0
+	TurboRipent - Entity ripping tool for GoldSrc BSPs
+	Version 2.2.0
 
 Copyright (C) 2025 Outerbeast
 This program is free software: you can redistribute it and/or modify
@@ -70,14 +70,15 @@ use super::controller::
     flag_changed
 };
 
-pub(crate) const ENTITY_LIST: &str = "entity_list";
-pub(crate) const ENTITY_LIST_SCROLL: &str = "entity_list_scroll";
+pub const ENTITY_LIST: &str = "entity_list";
+pub const ENTITY_LIST_SCROLL: &str = "entity_list_scroll";
 const ENTITY_LIST_PANEL: &str = "entity_list_panel";
-pub(crate) const FILTER: &str = "entity_filter";
-pub(crate) const PROPERTY_TABLE: &str = "property_table";
-pub(crate) const FLAG_TABLE: &str = "flag_table";
+pub const FILTER: &str = "entity_filter";
+pub const PROPERTY_TABLE: &str = "property_table";
+pub const FLAG_TABLE: &str = "flag_table";
 const PROPERTIES_PANEL: &str = "properties_panel";
-pub(crate) const SPAWNFLAG_BOXES: [u32; 32] =
+pub const STATUS: &str = "status_bar";
+pub const SPAWNFLAG_BOXES: [u32; 32] =
 {
     let mut masks = [0; 32];
     let mut i = 0;
@@ -101,9 +102,10 @@ const TITLE_COLOUR: Color = Color::Rgb( 230, 110, 50 ); // Panel/dialog titles
 const HIGHLIGHT_COLOUR: Color = Color::Rgb( 30, 30, 30 );
 const HIGHLIGHT_TEXT_COLOUR: Color = Color::Rgb( 128, 255, 128 );// Colour of the entity thats selected in the list
 const BUTTON_COLOUR: Color = Color::Rgb( 128, 255, 128 );
+const ERROR_COLOUR: Color = Color::Rgb( 255, 90, 90 );
 const CURSOR_FRONT_COLOUR: Color = Color::Rgb( 255, 255, 255 );
 const CURSOR_BACK_COLOUR: Color = Color::Rgb( 0, 0, 255 );
-/// Must mirror the wrap chain in build(): NamedView > ScrollView > NamedView, wrapped in ThemedView
+/// The entity list view. Must match the wrap chain in `build`.
 type EntityListPanel = Panel<ThemedView<NamedView<ScrollView<NamedView<SelectView<usize>>>>>>;// Ogres have layers
 type PropertyTablePanel = Panel<LinearLayout>;
 /// Creates a button rendered with square brackets instead of cursive's angle brackets
@@ -113,15 +115,43 @@ where F: Fn(&mut Cursive) + Send + Sync + 'static
     Button::new_raw( StyledString::styled( label, BUTTON_COLOUR ), cb )
 }
 /// Creates a popup dialog with a single button. Doesn't block.
-pub(crate) fn popup<F>(siv: &mut Cursive, title: &str, message: &str, button_text: &str, cb: F)
+pub fn popup<F>(siv: &mut Cursive, title: &str, message: &str, button_text: &str, cb: F)
 where F: Fn(&mut Cursive) + Send + Sync + 'static,
 {
     siv
         .add_layer( Dialog::text( message )
         .title( title )
-        .button( button_text, cb ) );
+        .button( button_text, move |siv|
+        {
+            cb( siv );
+            siv.pop_layer();
+        }) );
 }
-/// Applies a black-on-default theme to the root view
+/// One-line status footer showing the outcome of the last action
+pub fn status_line() -> impl View
+{
+    TextView::new( "" ).no_wrap().with_name( STATUS )
+}
+/// Shows a green status message
+pub fn set_status(siv: &mut Cursive, message: &str)
+{
+    set_status_coloured( siv, message, BUTTON_COLOUR );
+}
+/// Shows a red status message for failed actions
+pub fn set_status_error(siv: &mut Cursive, message: &str)
+{
+    set_status_coloured( siv, message, ERROR_COLOUR );
+}
+
+fn set_status_coloured(siv: &mut Cursive, message: &str, colour: Color)
+{
+    let updated = siv.call_on_name( STATUS, |status: &mut TextView|
+    {
+        status.set_content( StyledString::styled( message, colour ) );
+    });
+    debug_assert!( updated.is_some(), "Status TextView alias out of sync with build() in view.rs" );
+}
+/// Builds the editor theme.
 fn apply_theme() -> Theme
 {
     let mut theme = Theme::terminal_default();
@@ -138,8 +168,8 @@ fn apply_theme() -> Theme
 
     theme
 }
-/// Builds view, controller then runs the editor
-pub(crate) fn display(file_path: &Path, entities: &[EntityDictionary]) -> Result<(), Box<dyn Error>>
+/// Builds the editor, then runs it until it exits.
+pub fn display(file_path: &Path, entities: &[EntityDictionary]) -> Result<(), Box<dyn Error>>
 {
     let title = format!( "{APPNAME} - {}", file_path.file_name().unwrap_or_default().to_string_lossy() );
     crossterm::execute!( io::stdout(), terminal::SetTitle( &title ) )?;
@@ -147,6 +177,7 @@ pub(crate) fn display(file_path: &Path, entities: &[EntityDictionary]) -> Result
     siv.set_theme( apply_theme() );
     siv.add_fullscreen_layer( build() );
     EditorController::new( file_path, entities ).register( &mut siv );
+    set_status( &mut siv, "Ready — click a button or press Esc to exit" );
 
     siv.try_run()
 }
@@ -178,7 +209,9 @@ fn build() -> impl View
 
     let properties_table = Panel::new( LinearLayout::vertical()
         .child( properties_header )
-        .child( ScrollView::new( LinearLayout::vertical().with_name( PROPERTY_TABLE ) )
+        .child( ScrollView::new( LinearLayout::vertical()
+            .child( LinearLayout::vertical().with_name( PROPERTY_TABLE ) )
+            .child( property_add_button() ) )
         .scroll_x( false ) ) )
         .title( "Properties" )
         .with_name( PROPERTIES_PANEL )
@@ -191,6 +224,8 @@ fn build() -> impl View
     let btn_create = button( "🆕Create", |siv| with_controller( siv, EditorController::on_create ) );
     let btn_clone = button( "🖨️Clone", |siv | with_controller( siv, EditorController::on_clone ) );
     let btn_delete = button( "🗑️Delete", |siv| with_controller( siv, EditorController::on_delete ) );
+    let btn_copy = button( "📋Copy", |siv| with_controller( siv, EditorController::on_copy ) );
+    let btn_paste = button( "📥Paste", |siv| with_controller( siv, EditorController::on_paste ) );
     let btn_undo = button( "↩️Undo", |siv| with_controller( siv, EditorController::on_undo ) );
     let btn_redo = button( "↪️Redo", |siv| with_controller( siv, EditorController::on_redo ) );
     let btn_save = button( "💾Save", |siv| with_controller( siv, EditorController::on_save ) );
@@ -201,6 +236,10 @@ fn build() -> impl View
         .child( btn_clone )
         .child( DummyView{ }.fixed_width( 1 ) )
         .child( btn_delete )
+        .child( DummyView{ }.fixed_width( 1 ) )
+        .child( btn_copy )
+        .child( DummyView{ }.fixed_width( 1 ) )
+        .child( btn_paste )
         .child( DummyView{ }.fixed_width( 1 ) )
         .child( btn_undo )
         .child( DummyView{ }.fixed_width( 1 ) )
@@ -218,18 +257,22 @@ fn build() -> impl View
         .child( flags_panel )
         .child( buttons );
 
-    let layout = LinearLayout::horizontal()
+    let content = LinearLayout::horizontal()
         .child( LinearLayout::vertical()
         .child( list.full_height() )
         .child( filter )
             .fixed_width( LIST_WIDTH ) )
         .child( DummyView{ }.fixed_width( 1 ) )
-        .child( right.full_width() );
+        .child( right.full_width() )
+        .full_width();
 
-    layout.full_screen()
+    LinearLayout::vertical()
+        .child( content.full_height() )
+        .child( status_line().fixed_height( 1 ) )
+        .full_screen()
 }
 /// Updates the entity list panel title with the shown/total entity count
-pub(crate) fn set_entity_count(siv: &mut Cursive, shown: usize, total: usize, filtered: bool)
+pub fn set_entity_count(siv: &mut Cursive, shown: usize, total: usize, filtered: bool)
 {
     let title = 
     if filtered
@@ -245,7 +288,7 @@ pub(crate) fn set_entity_count(siv: &mut Cursive, shown: usize, total: usize, fi
     debug_assert!( updated.is_some(), "EntityListPanel alias out of sync with build() in view.rs" );
 }
 /// Updates the properties panel title to show the selected entity classname
-pub(crate) fn set_properties_title(siv: &mut Cursive, classname: Option<&str>)
+pub fn set_properties_title(siv: &mut Cursive, classname: Option<&str>)
 {
     let updated = siv.call_on_name( PROPERTIES_PANEL, |panel: &mut PropertyTablePanel|
     {
@@ -259,7 +302,7 @@ pub(crate) fn set_properties_title(siv: &mut Cursive, classname: Option<&str>)
     debug_assert!( updated.is_some(), "PropertyTablePanel alias out of sync with build() in view.rs" );
 }
 /// Builds one editable Key/Value table row for the given entity property
-pub(crate) fn property_row(index: usize, key: &str, value: &str) -> LinearLayout
+pub fn property_row(index: usize, key: &str, value: &str) -> LinearLayout
 {
     LinearLayout::horizontal()
         .child( EditView::new()
@@ -279,7 +322,7 @@ pub(crate) fn property_row(index: usize, key: &str, value: &str) -> LinearLayout
             move |siv| with_controller( siv, |ctrl, siv| ctrl.delete_property_row( siv, index ) ) ) )
 }
 /// Creates a right-aligned ➕ button appended below the last key/value row of the properties table
-pub(crate) fn property_add_button() -> LinearLayout
+pub fn property_add_button() -> LinearLayout
 {
     LinearLayout::horizontal()
     .child( DummyView{ }.full_width() )
@@ -288,8 +331,8 @@ pub(crate) fn property_add_button() -> LinearLayout
         with_controller( siv, |ctrl, siv| ctrl.on_add_property_row( siv ) );
     }))
 }
-/// Creates one spawnflag checkbox for the properties panel
-pub(crate) fn flag_checkbox(mask: u32, checked: bool) -> impl View
+/// Creates one spawnflag checkbox for the properties panel; its tick state is set by name on refresh
+pub fn flag_checkbox(mask: u32) -> impl View
 {
     let mut theme = Theme::default();
     theme.palette[PaletteColor::View] = BACKGROUND_COLOUR;
@@ -299,8 +342,8 @@ pub(crate) fn flag_checkbox(mask: u32, checked: bool) -> impl View
 
     LinearLayout::horizontal()
     .child( ThemedView::new( theme, Checkbox::new()
-        .with_checked( checked )
-        .on_change( move |siv, checked| flag_changed( siv, mask, checked ) ) ) )
+        .on_change( move |siv, checked| flag_changed( siv, mask, checked ) )
+        .with_name( format!( "flag_{mask}" ) ) ) )
     .child( DummyView{}.fixed_width( 1 ) )
     .child( TextView::new( mask.to_string() ) )
         .fixed_width( 20 )

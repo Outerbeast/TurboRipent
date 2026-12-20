@@ -1,6 +1,6 @@
 /*
-	TurboRipent - TUI Frontend for Ripent
-	Version 2.1.0
+	TurboRipent - Entity ripping tool for GoldSrc BSPs
+	Version 2.2.0
 
 Copyright (C) 2025 Outerbeast
 This program is free software: you can redistribute it and/or modify
@@ -16,11 +16,16 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
-use std::path::
+use std::
 {
-    Path,
-    PathBuf
+    path::
+    {
+        Path,
+        PathBuf
+    }
 };
+
+use indexmap::map::Entry;
 
 use cursive::
 {
@@ -33,6 +38,7 @@ use cursive::
     view::scroll::Scroller,
     views::
     {
+        Checkbox,
         Dialog,
         EditView,
         LinearLayout,
@@ -53,7 +59,7 @@ use super::view::
     PROPERTY_TABLE
 };
 /// Binds view events to controller callbacks
-pub(crate) fn with_controller<F>(siv: &mut Cursive, cb: F)
+pub fn with_controller<F>(siv: &mut Cursive, cb: F)
 where F: FnOnce(&mut EditorController, &mut Cursive)
 {   // The controller is taken out while the callback runs, so re-entrant callbacks cannot double-borrow it
     let Some( mut controller ) = siv.take_user_data::<_>()
@@ -65,20 +71,19 @@ where F: FnOnce(&mut EditorController, &mut Cursive)
     cb( &mut controller, siv );
     siv.set_user_data( controller );
 }
-/// A snapshot of the editor's mutable state for undo/redo
-/// I could do this in a cheaper way, but I'm too lazy to think of one right now
+/// A snapshot of the editor's state for undo and redo.
 #[derive( Clone )]
 struct UndoState
 {
-    entities: Vec<EntityDictionary>,
+    entities: Box<[EntityDictionary]>,
     selected_entity: Option<usize>
 }
-/// State of view/controller
+/// The editor's state.
 #[derive( Default )]
-pub(crate) struct EditorController
+pub struct EditorController
 {
     entities: Vec<EntityDictionary>,
-    saved: Vec<EntityDictionary>,
+    saved: Box<[EntityDictionary]>,
     filtered_idxs: Vec<usize>,
     selected_entity: Option<usize>,
     rows: Vec<(String, String)>,
@@ -86,25 +91,24 @@ pub(crate) struct EditorController
     updating_views: bool,
     undo_stack: Vec<UndoState>,
     redo_stack: Vec<UndoState>,
-    file_path: PathBuf
+    file_path: PathBuf,
+    clipboard: Option<arboard::Clipboard>
 }
 
 impl EditorController
 {
-    pub(crate) fn new(file_path: &Path, entities: &[EntityDictionary]) -> Self
+    pub fn new(file_path: &Path, entities: &[EntityDictionary]) -> Self
     {
         Self
         {
-            saved: entities.to_vec(),
+            saved: entities.into(),
             entities: entities.to_vec(),
             file_path: file_path.to_path_buf(),
             ..Default::default()
         }
     }
-    /// Binds the controller to the TUI and populates the entity list.
-    /// This should be called after the root view has been added.
-    /// Finally, the event loop must be run afterwards.
-    pub(crate) fn register(self, siv: &mut Cursive)
+    /// Attaches the controller to the UI and fills the entity list.
+    pub fn register(self, siv: &mut Cursive)
     {
         siv.set_user_data( self );
         siv.add_global_callback( Event::Key( Key::Esc ), |siv| with_controller( siv, EditorController::on_close ) );
@@ -134,7 +138,11 @@ impl EditorController
             return;
         }
 
-        self.commit_rows();
+        if self.has_pending_row_edits()
+        {
+            self.push_undo();
+            self.commit_rows();
+        }
 
         let filter = siv
             .call_on_name( FILTER, |input: &mut EditView| input.get_content().to_string() )
@@ -168,7 +176,8 @@ impl EditorController
 
         match self.filtered_idxs.first().copied()
         {
-            Some( idx ) => self.select_entity( siv, idx ),
+            Some( idx ) if self.selected_entity != Some( idx ) => self.select_entity( siv, idx ),
+            Some( _ ) => { }
             None =>
             {
                 self.selected_entity = None;
@@ -177,22 +186,28 @@ impl EditorController
             }
         }
     }
-    /// Recomputes the entity indices that match the given filter
+    /// Returns the indices of entities matching `filter`.
     fn compute_filtered_idxs(&self, filter: &str) -> Vec<usize>
     {
         let filter = filter.trim().to_lowercase();
+        let mut hay = String::new();
 
         self.entities
             .iter()
             .enumerate()
             .filter_map( |(idx, ent)|
             {
-                let matches = filter.is_empty()
-                    || ent.get_classname().to_lowercase().contains( &filter )
-                    || ent.iter().any( |(k, v)| k.to_lowercase().contains( &filter ) 
-                    || v.to_lowercase().contains( &filter ) );
+                let hit = |text: &str, hay: &mut String|
+                {
+                    hay.clear();
+                    hay.extend( text.chars().flat_map( char::to_lowercase ) );
+                    hay.contains( &filter )
+                };
 
-                matches.then_some( idx )
+                ( filter.is_empty()
+                    || hit( ent.get_classname(), &mut hay )
+                    || ent.iter().any( |(k, v)| hit( k, &mut hay ) || hit( v, &mut hay ) ) )
+                    .then_some( idx )
             })
         .collect()
     }
@@ -218,8 +233,8 @@ impl EditorController
         if self.has_pending_row_edits()
         {
             self.push_undo();
+            self.commit_rows();
         }
-        self.commit_rows();
         self.select_entity( siv, idx );
     }
     /// Moves the list highlight and the properties table onto the given entity
@@ -264,13 +279,14 @@ impl EditorController
     /// Whether the property rows differ from the currently selected entity's stored pairs.
     fn has_pending_row_edits(&self) -> bool
     {
-        let Some( idx ) = self.selected_entity
+        let Some( ent ) = self.selected_entity.and_then( |idx| self.entities.get( idx ) )
         else
         {
             return false;
         };
 
-        self.rows != self.entities.get( idx ).map( EntityDictionary::to_kv_pairs ).unwrap_or_default()
+        self.rows.len() != ent.len()
+            || ent.iter().any( |(k, v)| !self.rows.iter().any( |(rk, rv)| rk == k && rv == v ) )
     }
     /// Writes the property table rows back into the currently selected entity
     fn commit_rows(&mut self)
@@ -289,7 +305,7 @@ impl EditorController
                 .map( |(key, value)| ( key.as_str(), value.as_str() ) )
             .collect();
 
-            self.entities[idx] = EntityDictionary::from_kv_pairs( &pairs );
+            self.entities[idx] = EntityDictionary::from( pairs.as_slice() );
         }
     }
 
@@ -298,41 +314,72 @@ impl EditorController
         self.updating_views = true;
         siv.call_on_name( PROPERTY_TABLE, |table: &mut LinearLayout|
         {
-            table.clear();
-
-            for (index, row) in self.rows.iter().enumerate()
+            while table.len() > self.rows.len()
             {
-                table.add_child( view::property_row( index, &row.0, &row.1 ) );
+                table.remove_child( table.len() - 1 );
             }
 
-            if self.selected_entity.is_some()
+            while table.len() < self.rows.len()
             {
-                table.add_child( view::property_add_button() );
+                let index = table.len();
+                table.add_child( view::property_row( index, &self.rows[index].0, &self.rows[index].1 ) );
             }
-
         });
+
+        for (index, row) in self.rows.iter().enumerate()
+        {
+            siv.call_on_name( &format!( "property_key_{index}" ), |key: &mut EditView|
+            {
+                if key.get_content().as_str() != row.0.as_str()
+                {
+                    key.set_content( row.0.as_str() );
+                }
+            });
+
+            siv.call_on_name( &format!( "property_value_{index}" ), |value: &mut EditView|
+            {
+                if value.get_content().as_str() != row.1.as_str()
+                {
+                    value.set_content( row.1.as_str() );
+                }
+            });
+        }
+
+        let entity = self.selected_entity.and_then( |idx| self.entities.get( idx ) );
+        let flags = entity.and_then( EntityDictionary::get_spawnflags ).unwrap_or( 0 );
 
         siv.call_on_name( FLAG_TABLE, |table: &mut LinearLayout|
         {
-            table.clear();
-
-            if let Some( idx ) = self.selected_entity
+            if entity.is_none()
             {
-                let flags = self.entities[idx].get_spawnflags().unwrap_or( 0 );
-
+                table.clear();
+            }
+            else if table.is_empty()
+            {
                 for sf_boxs in view::SPAWNFLAG_BOXES.chunks( 4 )
                 {
                     let mut row = LinearLayout::horizontal();
 
                     for &mask in sf_boxs
                     {
-                        row.add_child( view::flag_checkbox( mask, flags & mask != 0 ) );
+                        row.add_child( view::flag_checkbox( mask ) );
                     }
 
                     table.add_child( row );
                 }
             }
         });
+
+        if entity.is_some()
+        {
+            for mask in view::SPAWNFLAG_BOXES
+            {
+                siv.call_on_name( &format!( "flag_{mask}" ), |cb: &mut Checkbox|
+                {
+                    cb.set_checked( flags & mask != 0 );
+                });
+            }
+        }
 
         self.updating_views = false;
 
@@ -344,16 +391,24 @@ impl EditorController
         view::set_properties_title( siv, classname );
     }
 
-    fn save_and_rebuild(&mut self, siv: &mut Cursive)
+    /// Saves, then rebuilds the list. Returns false if the save failed.
+    fn save_and_rebuild(&mut self, siv: &mut Cursive) -> bool
     {
+        let saved = 
         if let Err( e ) = self.save()
         {
-            eprintln!( "❌ Failed to save entities: {e}" );
-            return;
+            view::set_status_error( siv, "❌ Failed to save entities" );
+            view::popup( siv, "Error", &format!( "❌ Failed to save entities: {e}" ), "OK", |_| { } );
+            false
         }
+        else
+        {
+            true
+        };
 
         let filter = Self::current_filter( siv );
         self.rebuild_list( siv, &filter );
+        saved
     }
 
     fn property_changed(&mut self, siv: &mut Cursive, row: usize, is_key: bool, value: String)
@@ -379,8 +434,8 @@ impl EditorController
             self.sync_entity_list_label( siv );
         }
     }
-    /// Relabels the selected entity's entry in the listbox to match the edited classname.
-    /// An empty classname keeps the previously shown label instead of blanking the entry.
+    /// Updates the selected entity's list label to its classname. An empty classname keeps
+    /// the old label.
     fn sync_entity_list_label(&mut self, siv: &mut Cursive)
     {
         let Some( idx ) = self.selected_entity
@@ -420,21 +475,34 @@ impl EditorController
         self.updating_views = false;
     }
 
-    pub(crate) fn delete_property_row(&mut self, siv: &mut Cursive, row: usize)
+    pub fn delete_property_row(&mut self, siv: &mut Cursive, row: usize)
     {
         if row < self.rows.len()
         {
+            let key = self.rows[row].0.trim().to_string();
             self.push_undo();
             self.rows.remove( row );// move commit AFTER removing the row
             self.commit_rows();
             self.refresh_table( siv );
+
+            let message = 
+            if key.is_empty()
+            {
+                "Removed empty property row".to_string()
+            }
+            else
+            {
+                format!( "Removed property \"{key}\"" )
+            };
+
+            view::set_status( siv, &message );
         }
     }
 
     fn save(&mut self) -> anyhow::Result<()>
     {
         EntityDictionary::save_entities( &self.entities, &self.file_path )?;
-        self.saved = self.entities.clone();
+        self.saved = self.entities.as_slice().into();
         
         Ok( () )
     }
@@ -444,21 +512,37 @@ impl EditorController
         siv.call_on_name( FILTER, |input: &mut EditView| input.get_content().to_string() )
             .unwrap_or_default()
     }
+    /// The editor's clipboard handle, created on first use. It must stay alive on Linux/X11,
+    /// where it owns the selection.
+    fn clipboard(&mut self) -> Result<&mut arboard::Clipboard, arboard::Error>
+    {
+        if self.clipboard.is_none()
+        {
+            self.clipboard = Some( arboard::Clipboard::new()? );
+        }
+
+        Ok( self.clipboard.as_mut().expect( "clipboard initialized above" ) )
+    }
     // ============ UNDO / REDO ================
+    /// Captures the current state.
+    fn snapshot(&self) -> UndoState
+    {
+        UndoState
+        {
+            entities: self.entities.as_slice().into(),
+            selected_entity: self.selected_entity
+        }
+    }
     /// Snapshots the current state onto the undo stack and clears the redo stack.
     fn push_undo(&mut self)
     {
-        self.undo_stack.push( UndoState
-        {
-            entities: self.entities.clone(),
-            selected_entity: self.selected_entity
-        });
+        self.undo_stack.push( self.snapshot() );
         self.redo_stack.clear();
     }
     /// Restores the given snapshot and rebuilds every derived view/table.
     fn restore(&mut self, siv: &mut Cursive, state: UndoState)
     {
-        self.entities = state.entities;
+        self.entities = state.entities.into_vec();
         self.selected_entity = state.selected_entity;
         let filter = Self::current_filter( siv );
         self.filtered_idxs = self.compute_filtered_idxs( &filter );
@@ -507,78 +591,88 @@ impl EditorController
         }
     }
 
-    pub(crate) fn on_undo(&mut self, siv: &mut Cursive)
+    pub fn on_undo(&mut self, siv: &mut Cursive)
     {
         self.commit_rows();
         let Some( state ) = self.undo_stack.pop()
         else
         {
+            view::set_status_error( siv, "Nothing to undo" );
             return
         };
-        self.redo_stack.push( UndoState
-        {
-            entities: self.entities.clone(),
-            selected_entity: self.selected_entity
-        });
+        self.redo_stack.push( self.snapshot() );
         self.restore( siv, state );
+        view::set_status( siv, "↩️ Undid last change" );
     }
 
-    pub(crate) fn on_redo(&mut self, siv: &mut Cursive)
+    pub fn on_redo(&mut self, siv: &mut Cursive)
     {
         let Some( state ) = self.redo_stack.pop()
         else
         {
+            view::set_status_error( siv, "Nothing to redo" );
             return
         };
-        self.undo_stack.push( UndoState
-        {
-            entities: self.entities.clone(),
-            selected_entity: self.selected_entity
-        });
+        self.undo_stack.push( self.snapshot() );
         self.restore( siv, state );
+        view::set_status( siv, "↪️ Redid last change" );
     }
     // ============ BUTTON CALLBACKS ================
-    pub(crate) fn on_create(&mut self, siv: &mut Cursive)
+    pub fn on_create(&mut self, siv: &mut Cursive)
     {
         self.commit_rows();
         self.push_undo();
-        self.entities.push( EntityDictionary::new( "new_entity" ) );
+        self.entities.push( EntityDictionary::from_classname( "new_entity" ) );
         let new_idx = self.entities.len() - 1;
         // Reset the filter so the new entity is visible in the list
         self.updating_views = true;
         siv.call_on_name( FILTER, |input: &mut EditView| input.set_content( "" ) );
         self.updating_views = false;
-        self.save_and_rebuild( siv );
+        let saved = self.save_and_rebuild( siv );
         self.set_active_entity( siv, new_idx );
+
+        if saved
+        {
+            view::set_status( siv, &format!( "🆕 Created new_entity ({} entities)", self.entities.len() ) );
+        }
     }
 
-    pub(crate) fn on_clone(&mut self, siv: &mut Cursive)
+    pub fn on_clone(&mut self, siv: &mut Cursive)
     {
         self.commit_rows();
 
         let Some( cloned ) = self.selected_entity.and_then( |idx| self.entities.get( idx ).cloned() )
         else
         {
+            view::set_status_error( siv, "No entity selected" );
             return
         };
 
+        let classname = cloned.get_classname().to_string();
         self.push_undo();
         self.entities.push( cloned );
         let new_idx = self.entities.len() - 1;
-        self.save_and_rebuild( siv );
+        let saved = self.save_and_rebuild( siv );
         self.set_active_entity( siv, new_idx );
+
+        if saved
+        {
+            view::set_status( siv, &format!( "🖨️ Cloned {classname} ({} entities)", self.entities.len() ) );
+        }
     }
 
-    pub(crate) fn on_delete(&mut self, siv: &mut Cursive)
+    pub fn on_delete(&mut self, siv: &mut Cursive)
     {
         self.commit_rows();
 
         let Some( idx ) = self.selected_entity
         else
         {
+            view::set_status_error( siv, "No entity selected" );
             return
         };
 
+        let classname = self.entities.get( idx ).map( |entity| entity.get_classname().to_string() ).unwrap_or_default();
         self.push_undo();
 
         if idx < self.entities.len()
@@ -586,11 +680,119 @@ impl EditorController
             self.entities.remove( idx );
         }
 
-        self.save_and_rebuild( siv );
+        if self.save_and_rebuild( siv )
+        {
+            view::set_status( siv, &format!( "🗑️ Deleted {classname} ({} entities)", self.entities.len() ) );
+        }
     }
 
-    pub(crate) fn on_add_property_row(&mut self, siv: &mut Cursive)
+    /// Copies the selected entity to the clipboard in Display (!!EPAIRS) format
+    pub fn on_copy(&mut self, siv: &mut Cursive)
+    {   // commit pending edits so the clipboard holds what the user sees
+        self.commit_rows();
+
+        let Some( entity ) = self.selected_entity.and_then( |idx| self.entities.get( idx ) )
+        else
+        {
+            view::set_status_error( siv, "No entity selected" );
+            return
+        };
+
+        let classname = entity.get_classname().to_string();
+        let text = format!( "{entity}" );
+
+        match self.clipboard().and_then( |cb| cb.set_text( text ) )
+        {
+            Ok( () ) => view::set_status( siv, &format!( "📋 Copied {classname} to clipboard" ) ),
+            Err( e ) =>
+            {
+                view::set_status_error( siv, "❌ Failed to copy to clipboard" );
+                super::view::popup( siv, "Error", &format!( "❌ Failed to copy: {e}" ), "OK", |_| { } );
+            }
+        }
+    }
+    /// Merges the clipboard entity into the selected entity. Conflicting keys get a `#N`
+    /// suffix.
+    pub fn on_paste(&mut self, siv: &mut Cursive)
+    {
+        self.commit_rows();
+
+        let text = match self.clipboard().and_then( |cb| cb.get_text() )
+        {
+            Ok( text ) => text,
+            Err( e ) =>
+            {
+                view::set_status_error( siv, "❌ Failed to read clipboard" );
+                super::view::popup( siv, "Error", &format!( "❌ Failed to read clipboard: {e}" ), "OK", |_| { } );
+                return;
+            }
+        };
+
+        let wrapped = format!( "{{{text}}}" );
+        let src = EntityDictionary::from_ent_txt( &wrapped )
+            .into_iter()
+            .next()
+            .filter( |ent| !ent.is_empty() );
+
+        let Some( src ) = src
+        else
+        {
+            view::set_status_error( siv, "Clipboard does not contain an entity" );
+            super::view::popup( siv, "Error", "❌ Clipboard does not contain an entity.", "OK", |_| { } );
+            return;
+        };
+
+        let Some( idx ) = self.selected_entity.filter( |&idx| idx < self.entities.len() )
+        else
+        {
+            view::set_status_error( siv, "No entity selected" );
+            return
+        };
+
+        self.push_undo();
+
+        for ( key, value ) in src.iter()
+        {
+            if key == "classname"
+            {   // The destination classname is always overwritten
+                self.entities[idx].insert( key.clone(), value.clone() );
+            }
+            else if self.entities[idx].contains_key( key )
+            {
+                let mut n = 0;
+
+                loop
+                {
+                    n += 1;
+                    if let Entry::Vacant( e ) = self.entities[idx].entry( format!( "{key}#{n}" ) )
+                    {
+                        e.insert( value.clone() );
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                self.entities[idx].insert( key.clone(), value.clone() );
+            }
+        }
+
+        self.load_rows();
+        self.sync_entity_list_label( siv );
+        self.refresh_table( siv );
+
+        let classname = self.entities[idx].get_classname().to_string();
+        view::set_status( siv, &format!( "📥 Pasted entity into {classname}" ) );
+    }
+
+    pub fn on_add_property_row(&mut self, siv: &mut Cursive)
     {   // Commit pending edits first so they are not clobbered by the table rebuild
+        let Some( _ ) = self.selected_entity
+        else
+        {
+            return
+        };
+
         self.commit_rows();
         self.push_undo();
         self.rows.push( ( String::new(), String::new() ) );
@@ -601,26 +803,34 @@ impl EditorController
             Ok( _o ) => { },
             Err(  _e ) => { },
         }
+
+        view::set_status( siv, "➕ Added property row" );
     }
 
-    pub(crate) fn on_save(&mut self, siv: &mut Cursive)
+    pub fn on_save(&mut self, siv: &mut Cursive)
     {
         self.commit_rows();
         if let Err( e ) = self.save()
         {
-            eprintln!( "❌ Failed to save entities: {e}" );
+            view::set_status_error( siv, "❌ Failed to save entities" );
+            view::popup( siv, "Error", &format!( "❌ Failed to save entities: {e}" ), "OK", |_| { } );
         }
         else
         {
             siv.quit();
         }
     }
-    // I don't think this ever gets called.
-    pub(crate) fn on_close(&mut self, siv: &mut Cursive)
-    {   // No changes to save, just exit
+    fn on_close(&mut self, siv: &mut Cursive)
+    {   // Esc closes the top dialog first, so popups/confirm dialogs never stack
+        if siv.screen().len() > 1
+        {
+            siv.pop_layer();
+            return;
+        }
+        // No changes to save, just exit
         self.commit_rows();
 
-        if self.entities == self.saved
+        if self.entities.as_slice() == &*self.saved
         {
             siv.quit();
             return;
@@ -636,12 +846,13 @@ impl EditorController
                 {
                     if let Err( e ) = ctrl.save()
                     {
-                        let s_err = format!( "❌ Failed to save entities: {e}" );
-                        eprint!( "{s_err}" );
-                        super::view::popup( siv, "Error", &s_err, "OK", |_| { } );
+                        view::set_status_error( siv, "❌ Failed to save entities" );
+                        super::view::popup( siv, "Error", &format!( "❌ Failed to save entities: {e}" ), "OK", |_| { } );
                     }
-                    
-                    siv.quit();
+                    else
+                    {
+                        siv.quit();
+                    }
                 })
             })
             .button( "No", |siv| siv.quit() )
@@ -656,12 +867,12 @@ impl EditorController
     }
 }
 // ============ CALLBACK GLUE FOR THE VIEW ================
-pub(crate) fn property_changed(siv: &mut Cursive, row: usize, is_key: bool, value: String)
+pub fn property_changed(siv: &mut Cursive, row: usize, is_key: bool, value: String)
 {
     with_controller( siv, |ctrl, siv| ctrl.property_changed( siv, row, is_key, value ) );
 }
 
-pub(crate) fn flag_changed(siv: &mut Cursive, mask: u32, checked: bool)
+pub fn flag_changed(siv: &mut Cursive, mask: u32, checked: bool)
 {
     with_controller( siv, |ctrl, siv|
     {
@@ -676,7 +887,11 @@ pub(crate) fn flag_changed(siv: &mut Cursive, mask: u32, checked: bool)
             return
         };
 
-        let mut flags = ctrl.entities.get( idx ).unwrap_or(  &EntityDictionary::new( "new_entity" ) ).get_spawnflags().unwrap_or( 0 );
+        let mut flags = ctrl.entities
+            .get( idx )
+            .and_then( EntityDictionary::get_spawnflags )
+        .unwrap_or( 0 );
+    
         ctrl.commit_rows();
         ctrl.push_undo();
 

@@ -1,6 +1,6 @@
-﻿/*
-	TurboRipent - TUI Frontend for Ripent
-	Version 2.1.0
+/*
+	TurboRipent - Entity ripping tool for GoldSrc BSPs
+	Version 2.2.0
 
 Copyright (C) 2025 Outerbeast
 This program is free software: you can redistribute it and/or modify
@@ -16,8 +16,8 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
-pub(crate) mod view;
-pub(crate) mod controller;
+pub mod view;
+pub mod controller;
 
 use std::path::
 {
@@ -39,20 +39,20 @@ use super::
 };
 
 use crate::prelude::*;
-/// Launch the application with the given to BSP or ENT
-pub(crate) fn launch(chosen_path: impl AsRef<Path>) -> Result<()>
+/// Opens the editor for a BSP or ENT file, prompting for one if needed.
+pub fn launch(chosen_path: impl AsRef<Path>) -> Result<()>
 {
     let chosen_path = chosen_path.as_ref();
     let edit_path =
     if chosen_path.to_string_lossy().is_empty()
-    || !chosen_path.has_extension( &[EXT_BSP, EXT_ENT, EXT_POINT_ENT, EXT_BRUSH_ENT] )
+    || !chosen_path.has_extension( EntityFileType::VARIANTS )
     {
         let path_str =
-        get_prompt_input( "Drag a BSP or ENT file you want to edit (enter 'x' to cancel):" );
+        get_prompt_input( "Drag a BSP/ENT file file you want to edit (enter 'x' to cancel):" );
 
         if path_str.is_empty() || path_str == "x"
         {
-            bail!( "User cancelled." );
+            bail!( "No file selected." );
         }
 
         PathBuf::from( path_str )

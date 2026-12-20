@@ -1,6 +1,6 @@
 /*
-	TurboRipent - TUI Frontend for Ripent
-	Version 2.1.0
+	TurboRipent - Entity ripping tool for GoldSrc BSPs
+	Version 2.2.0
 
 Copyright (C) 2025 Outerbeast
 This program is free software: you can redistribute it and/or modify
@@ -18,19 +18,23 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
 use std::
 {
-    collections::HashMap,
-    fmt::Write,
+    ffi::OsStr,
+    fmt::
+    {
+        self,
+        Display,
+        Write
+    },
     fs,
+    ops::
+    {
+        Deref,
+        DerefMut
+    },
     path::
     {
         Path,
         PathBuf
-    },
-    ops::
-    {
-        Deref,
-        DerefMut,
-        Index
     }
 };
 
@@ -41,55 +45,124 @@ use anyhow::
 };
 
 use crossterm::style::Stylize;
+use indexmap::IndexMap;
+
+use strum_macros::
+{
+    AsRefStr,
+    EnumString,
+    VariantArray
+};
 
 use crate::prelude::*;
+/// The type of an entity or BSP file, from its extension.
+#[derive( Copy, Clone, Debug, PartialEq, Eq, Hash, AsRefStr, EnumString, VariantArray )]
+#[strum( ascii_case_insensitive )]
+pub enum EntityFileType
+{
+    #[strum( to_string = "bsp" )] Bsp,
+    #[strum( to_string = "ent" )] Ent,
+    #[strum( to_string = "entp" )] PointEnt,
+    #[strum( to_string = "entm" )] BrushEnt
+}
 
-pub(crate) const EXT_ENT: &str = "ent";
-pub(crate) const EXT_POINT_ENT: &str = "entp";
-pub(crate) const EXT_BRUSH_ENT: &str = "entm";
-pub(crate) const EXT_BSP: &str = "bsp";
+impl EntityFileType
+{
+    /// Returns the file type for the path's extension, or `None` for a folder, a missing
+    /// extension, or an unknown one.
+    pub fn of(path: &Path) -> Option<Self>
+    {
+        path
+            .extension()
+            .and_then( |ext| ext.to_str() )
+            .and_then( |ext| ext.parse().ok() )
+    }
+    /// True for `.ent`, `.entp` and `.entm` files.
+    pub const fn is_entity_file(&self) -> bool
+    {
+        matches!( self, Self::Ent | Self::PointEnt | Self::BrushEnt )
+    }
+}
+/// Lets `Path::with_extension` take an `EntityFileType` directly. A bare `.as_ref()` is
+/// ambiguous with the derived `AsRef<str>`, so spell it `<Self as AsRef<str>>::as_ref`.
+impl AsRef<OsStr> for EntityFileType
+{
+    fn as_ref(&self) -> &OsStr
+    {
+        OsStr::new( <Self as AsRef<str>>::as_ref( self ) )
+    }
+}
 
 #[derive( Clone, Default, Debug, PartialEq )]
-pub(crate) struct EntityDictionary(HashMap<String, String>);
+pub struct EntityDictionary(pub(crate) IndexMap<String, String>);
 
 impl EntityDictionary
-{   /// Constructor
-    pub(crate) fn new(classname: &str) -> Self
+{   /// Creates a dictionary holding only the given classname.
+    pub fn from_classname(classname: &str) -> Self
     {
-        Self( HashMap::from( [( "classname".to_string(), classname.to_string() )] ) )
+        Self( [( "classname".to_string(), classname.to_string() )].into_iter().collect() )
     }
-    /// Constructor
-    fn from_ent_block(ent_block: &str) -> Self
+    /// Parses entity text and returns an array ptr to the dictionaries.
+    #[inline] pub fn from_ent_txt(ent_txt: &str) -> Box<[Self]>
     {
-        let mut this = Self::default();
-        let mut iter = ent_block.split( '"' ).skip( 1 ).step_by( 2 );
+        Self::parse_entity_blocks( ent_txt ).collect()
+    }
+    /// Parses entity text one `{...}` block at a time.
+    pub fn parse_entity_blocks(ent_txt: &str) -> impl Iterator<Item = Self>
+    {
+        let mut blocks = vec![];
+        let mut block = String::new();
+        let mut in_block = false;
+        let mut in_quote = false;
 
-        while let Some( key ) = iter.next()
+        for (i, ch) in ent_txt.char_indices()
         {
-            if let Some( value ) = iter.next()
+            if !in_block
             {
-                this.insert( key.to_string(), value.to_string() );
+                if ch == '{'
+                {
+                    in_block = true;
+                    in_quote = false;
+                    block.clear();
+                }
+                continue;
+            }
+
+            match ch
+            {
+                '"' =>
+                {
+                    in_quote = !in_quote;
+                    block.push( ch );
+                }
+                '}' if !in_quote =>
+                {
+                    blocks.push( Self::from( block.as_str() ) );
+                    in_block = false;
+                }
+                '}' =>
+                {   // A closing brace inside a quoted value is ordinary text, unless
+                    // the quote never closes (malformed input): then it still ends the
+                    // block so later entities are not swallowed.
+                    if ent_txt[i + ch.len_utf8()..].contains( '"' )
+                    {
+                        block.push( ch );
+                    }
+                    else
+                    {
+                        blocks.push( Self::from( block.as_str() ) );
+                        in_block = false;
+                        in_quote = false;
+                    }
+                }
+                _ => block.push( ch ),
             }
         }
 
-        this
+        blocks.into_iter()
     }
-    /// Collection constructor - entity plain text to edicts
-    #[inline] pub(crate) fn from_ent_txt(ent_txt: &str) -> Vec<Self>
-    {
-        Self::make_iter( ent_txt ).collect()
-    }
-    /// Iterator constructor - entity plain text to edicts iterator
-    pub(crate) fn make_iter(ent_txt: &str) -> impl Iterator<Item = Self>
-    {
-        ent_txt.split( '{' ).skip( 1 ).filter_map( |block|
-        {
-            let inner = block.split_once( '}' )?.0;
-            Some( Self::from_ent_block( inner ) )
-        })
-    }
-
-    pub(crate) fn get_classname(&self) -> &str
+    
+    pub fn get_classname(&self) -> &str
     {
         self.0
             .get( "classname" )
@@ -97,8 +170,8 @@ impl EntityDictionary
             .map( |s| s.as_str() )
         .unwrap_or( "<no classname>" )
     }
-    /// Returns the brush model index for brush entities (worldspawn returns 0), or None for point entities.
-    pub(crate) fn get_model_index(&self) -> Option<usize>
+    /// Returns the brush model index, or `None` for a point entity. Worldspawn is model 0.
+    pub fn get_model_index(&self) -> Option<usize>
     {
         if self.get_classname() == "worldspawn"
         {
@@ -110,52 +183,36 @@ impl EntityDictionary
             .and_then( |m| m.strip_prefix( '*' ) )
             .and_then( |s| s.parse().ok() )
     }
-    /// Returns the spawnflags value for entities that have it, or None for entities that don't.
-    #[inline] pub(crate) fn get_spawnflags(&self) -> Option<u32>
+    /// Returns the entity's `spawnflags`, or `None` if it has none.
+    #[inline] pub fn get_spawnflags(&self) -> Option<u32>
     {
         self.0.get( "spawnflags" ).and_then( |s| s.parse().ok() )
     }
 
-    pub(crate) fn set_spawnflags(&mut self, flags: u32)
+    pub fn set_spawnflags(&mut self, flags: u32)
     {
         if flags == 0
         {
-            self.0.remove( "spawnflags" );
+            self.0.shift_remove( "spawnflags" );
             return;
         }
 
         self.0.insert( "spawnflags".to_string(), flags.to_string() );
     }
 
-    pub(crate) fn from_kv_pairs(pairs: &[(&str, &str)] ) -> Self
+    pub fn to_kv_pairs(&self) -> Vec<(String, String)>
     {
-        let mut this = EntityDictionary::default();
+        let mut pairs: Vec<_> = self
+            .iter()
+            .map( |(k, v)| ( k.clone(), v.clone() ) )
+        .collect();
+    
+        pairs.sort_unstable_by( |a, b| a.0.cmp( &b.0 ) );
 
-        for row in pairs
-        {
-            let key = row.0.trim();
-
-            if !key.is_empty()
-            {
-                this.insert( key.to_string(), row.1.to_string() );
-            }
-        }
-
-        this
+        pairs
     }
 
-    pub(crate) fn to_kv_pairs(&self) -> Vec<(String, String)>
-    {
-        let mut keys: Vec<_> = self.keys().map( |key| key.as_str() ).collect();
-        keys.sort();
-
-        keys
-            .into_iter()
-            .map( |key| ( key.to_string(), self[key].to_string() ) )
-        .collect()
-    }
-
-    pub(crate) fn to_txt(entities: &[Self]) -> String
+    pub fn to_txt(entities: &[Self]) -> String
     {
         let mut buf = String::new();
 
@@ -178,82 +235,122 @@ impl EntityDictionary
 
         buf
     }
-    /// Loads entities from ENT or BSP files, returns a collection of edicts
-    pub(crate) fn load_entities(file_path: &Path) -> Result<Vec<Self>>
+    /// Loads entities from an ENT or BSP file.
+    pub fn load_entities(file_path: &Path) -> Result<Box<[Self]>>
     {
-        match file_path.extension().and_then( |ext| ext.to_str() )
-        {
-            Some( EXT_ENT ) | Some( EXT_POINT_ENT ) | Some( EXT_BRUSH_ENT ) =>
-                Ok( Self::from_ent_txt( &fs::read_to_string( file_path )? ) ),
-            
-            Some( EXT_BSP ) =>
-            {
-                let bsp = BspFile::load( file_path )?;
-                Ok( Self::from_ent_txt( &ExtractTarget::Text.with( &bsp, None )? ) )
-            }
+        let ext = file_path.extension().and_then( |ext| ext.to_str() );
 
-            Some( other_ext ) => bail!( "Invalid file type '{other_ext}'. Requires ENT/BSP." ),
-            None => bail!( "Cannot use folder. Must specify a ENT/BSP file." )
-        }
+        match EntityFileType::of( file_path )
+        {
+            Some( EntityFileType::Bsp ) => Ok( Self::from_ent_txt( &ExtractTarget::Text.with( &MapBinary::load( file_path )?, None )? ) ),
+            Some( _ ) => Ok( Self::from_ent_txt( &fs::read_to_string( file_path )? ) ),
+            None => bail!( 
+            match ext
+            {
+                Some( other_ext ) => format!( "Invalid file type '{other_ext}'. Requires ENT/BSP." ),
+                None => "Cannot use folder. Must specify a ENT/BSP file.".to_string()
+            })
+        }          
     }
-    /// Saves a collection of entities to a file.
-    /// For plain ENT text files, contents are overwritten and saved
-    /// For BSP files, the entity data is imported into the BSP
-    pub(crate) fn save_entities(entities: &[Self], file_path: &Path) -> Result<()>
+    /// Writes entities to an ENT file, or into a BSP's entity lump.
+    pub fn save_entities(entities: &[Self], file_path: &Path) -> Result<()>
     {
         let ent_txt = Self::to_txt( entities );
+        let ext = file_path.extension().and_then( |ostr| ostr.to_str() );
 
-        match file_path.extension().and_then( |ostr| ostr.to_str() )
+        match EntityFileType::of( file_path )
         {
-            Some( EXT_ENT ) | Some( EXT_POINT_ENT ) | Some( EXT_BRUSH_ENT ) => Ok( fs::write( file_path, &ent_txt )? ),
-            Some( EXT_BSP ) => Ok( ImportSource::Text( ent_txt ).with( BspFile::load( file_path )? )?.save()? ),
-            Some( other_ext ) => bail!( "Invalid file type '{other_ext}'. Requires ENT/BSP." ),
-            None => bail!( "Cannot use folder. Must specify a ENT/BSP file." )
+            Some( EntityFileType::Bsp ) => Ok( ImportSource::Text( ent_txt ).with( MapBinary::load( file_path )? )?.save()? ),
+            Some( _ ) => Ok( fs::write( file_path, &ent_txt )? ),
+            None => bail!(
+            match ext
+            {
+                Some( other_ext ) => format!( "Invalid file type '{other_ext}'. Requires ENT/BSP." ),
+                None => "Cannot use folder. Must specify a ENT/BSP file.".to_string()
+            })
         }
     }
-    /// Converts a JSON string into a vector of EntityDictionary objects.
-    #[cfg( false )]
-    pub fn from_json(json: &str) -> Result<Vec<Self>>
-    {
-        serde_json::from_str( json )?.iter().map( |v|
-        {
-            let map = v["KeyValues"].as_object().context( "missing KeyValues" )?;
+}
 
-            Ok( Self( map
-                .iter()
-                .map( |(k, v)| ( k.clone(), v.as_str().unwrap_or_default().to_string() ) )
-                .collect() ) )
-        })
-        .collect()
-    }
-    /// Converts a vector of EntityDictionary objects into a JSON string.
-    #[cfg( false )]
-    pub fn to_json(entities: &[Self]) -> String
+impl From<&str> for EntityDictionary
+{   /// Builds a dictionary from one entity block.
+    fn from(ent_block: &str) -> Self
     {
-        let arr: Vec<_> = entities.iter().map( |e| serde_json::json!({ "KeyValues": e.0 }) ).collect();
-        serde_json::to_string_pretty( &arr ).unwrap()
+        let mut this = Self::default();
+        let mut iter = ent_block.split( '"' ).skip( 1 ).step_by( 2 );
+
+        while let Some( key ) = iter.next()
+        {
+            if let Some( value ) = iter.next()
+            {
+                this.insert( key.to_string(), value.to_string() );
+            }
+        }
+
+        this
+    }
+}
+
+impl From<&[(&str, &str)]> for EntityDictionary
+{   /// Builds a dictionary from key/value pairs.
+    fn from(kvs: &[(&str, &str)]) -> Self
+    {
+        let mut this = Self::default();
+
+        for row in kvs
+        {
+            let key = row.0.trim();
+
+            if !key.is_empty()
+            {
+                this.insert( key.to_string(), row.1.to_string() );
+            }
+        }
+
+        this
     }
 }
 
 impl Deref for EntityDictionary
 {
-    type Target = HashMap<String, String>;
+    type Target = IndexMap<String, String>;
 
-    fn deref(&self) -> &Self::Target { &self.0 }
+    fn deref(&self) -> &Self::Target
+    { 
+        &self.0
+    }
 }
 
 impl DerefMut for EntityDictionary
 {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+    fn deref_mut(&mut self) -> &mut Self::Target
+    { 
+        &mut self.0 
+    }
 }
 
-impl Index<&str> for EntityDictionary
+impl Display for EntityDictionary
 {
-    type Output = String;
+    /// Writes `!!EPAIRS`, then one `"key" "value"` line per pair.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+    {
+        let mut buf = String::from( "!!EPAIRS\n" );
+        for (k, v) in self.iter()
+        {
+            writeln!( &mut buf, "\"{k}\" \"{v}\"" ).expect( "infallible write" );
+        }
 
-    fn index(&self, key: &str) -> &String { &self.0[key] }
+        buf.pop();// Remove the trailing newline
+        write!( f, "{buf}" )
+    }
 }
-pub(crate) enum ExtractTarget
+/// Returns the entity text with trailing NUL padding removed.
+pub(crate) fn entity_text(data: &[u8]) -> &[u8]
+{
+    let end = data.iter().rposition( |&byte| byte != 0 ).map_or( 0, |last| last + 1 );
+    &data[..end]
+}
+pub enum ExtractTarget
 {
     Text,
     Single,
@@ -262,29 +359,18 @@ pub(crate) enum ExtractTarget
 
 impl ExtractTarget
 {
-    /// Extracts entity data from a BSP file.
-    /// Returns the extracted data as a string.
-    /// If a output path is specified, the extracted data will be written to that path as an:
-    /// - ent file (Single)
-    /// - entp + entm (Split)
-    pub(crate) fn with(&self, bsp: &BspFile, some_output_path: Option<&Path>) -> Result<String>
+    /// Returns the BSP's entity text. With an output path, also writes it as a single `.ent`
+    /// or a `.entp` + `.entm` pair.
+    pub fn with(&self, bsp: &MapBinary, some_output_path: Option<&Path>) -> Result<String>
     {
-        let ent_data = bsp.slice_lump( LumpIdx::Entities );
+        let ent_data = entity_text( bsp.lump( LumpType::Entities )? );
 
         if ent_data.is_empty()
         {
             bail!( "Entity lump is empty" );
         }
 
-        let all_ents =
-        if let Some( &0 ) = ent_data.last()
-        {
-            str::from_utf8( &ent_data[..ent_data.len() - 1] )?.to_owned()
-        }
-        else
-        {
-            str::from_utf8( ent_data )?.to_owned()
-        };
+        let all_ents = str::from_utf8( ent_data )?.to_owned();
 
         match self
         {
@@ -309,28 +395,15 @@ impl ExtractTarget
                     bail!( "ExtractTarget::Split requires an output path" );
                 };
                 
-                let( mut point_ents, mut brush_ents ) = ( String::new(), String::new() );
+                let( brush_ents, point_ents ): ( Vec<_>, Vec<_> ) =
+                    EntityDictionary::parse_entity_blocks( &all_ents )
+                        .partition( |ent| ent.get_model_index().is_some() );
 
-                for ent in EntityDictionary::make_iter( &all_ents )
-                {
-                    let is_brush = ent.get_model_index().is_some();
-                    let line = EntityDictionary::to_txt( &[ent] );
-
-                    if is_brush
-                    {
-                        brush_ents.push_str( &line );
-                    }
-                    else
-                    {
-                        point_ents.push_str( &line );
-                    }
-                }
-
-                fs::write( out.with_extension( EXT_POINT_ENT ), point_ents.as_bytes() )?;
-                fs::write( out.with_extension( EXT_BRUSH_ENT ), brush_ents.as_bytes() )?;
+                fs::write( out.with_extension( EntityFileType::PointEnt ), EntityDictionary::to_txt( &point_ents ) )?;
+                fs::write( out.with_extension( EntityFileType::BrushEnt ), EntityDictionary::to_txt( &brush_ents ) )?;
 
                 println!( "Extracted split entities → {:?} and {:?}",
-                    out.with_extension( EXT_POINT_ENT ), out.with_extension( EXT_BRUSH_ENT ) );
+                    out.with_extension( EntityFileType::PointEnt ), out.with_extension( EntityFileType::BrushEnt ) );
 
                 Ok( all_ents )
             }
@@ -338,7 +411,7 @@ impl ExtractTarget
     }
 }
 
-pub(crate) enum ImportSource
+pub enum ImportSource
 {
     Text(String),
     Single(PathBuf),
@@ -347,10 +420,9 @@ pub(crate) enum ImportSource
 
 impl ImportSource
 {
-    /// Imports entity data from an entity file into a BSP.
-    /// The BSP file is NOT ovewritten here - BspFile::save() must be executed after this function returns OK.
-    /// This avoids BSP corruption.
-    pub(crate) fn with(self, mut bsp: BspFile) -> Result<BspFile>
+    /// Loads entity text from the source and replaces the BSP's entity lump. The BSP file is
+    /// not written until `save()` is called.
+    pub fn with(self, mut bsp: MapBinary) -> Result<MapBinary>
     {
         let ent_txt = 
         match self
@@ -359,19 +431,23 @@ impl ImportSource
             Self::Single( p ) => fs::read_to_string( p )?,
             Self::Split( base ) => // Content has to be combined before importing
             {
-                let point_ents_file = base.with_extension( EXT_POINT_ENT );
-                let brush_ents_file = base.with_extension( EXT_BRUSH_ENT );
+                let point_ents_file = base.with_extension( EntityFileType::PointEnt );
+                let brush_ents_file = base.with_extension( EntityFileType::BrushEnt );
+                // Both halves are named in both failure messages, and the pair is a fixed
+                // requirement rather than something the caller varies, so it is bound once
+                // here instead of being spelled into each `bail!` separately.
+                let both_required = format!( "Both .{} and .{} are required.",
+                    <EntityFileType as AsRef<str>>::as_ref( &EntityFileType::PointEnt ),
+                    <EntityFileType as AsRef<str>>::as_ref( &EntityFileType::BrushEnt ) );
 
-                if !point_ents_file.try_exists().unwrap_or( false )
+                if !point_ents_file.try_exists()?
                 {
-                    bail!( "Cannot import split entities: missing {point_ents_file:?}.\n
-                        Both .{EXT_POINT_ENT} and .{EXT_BRUSH_ENT} are required." );
+                    bail!( "Cannot import split entities: missing {point_ents_file:?}.\n{both_required}" );
                 }
 
-                if !brush_ents_file.try_exists().unwrap_or( false )
+                if !brush_ents_file.try_exists()?
                 {
-                    bail!( "Cannot import split entities: missing {brush_ents_file:?}.\n
-                        Both .{EXT_POINT_ENT} and .{EXT_BRUSH_ENT} are required." );
+                    bail!( "Cannot import split entities: missing {brush_ents_file:?}.\n{both_required}" );
                 }
 
                 let mut combined = fs::read_to_string( &point_ents_file )?;
@@ -382,22 +458,33 @@ impl ImportSource
             }
         };
 
-        let mut entities = EntityDictionary::from_ent_txt( &normalise_entities( &ent_txt ) );
-        strip_invalid_brushents( &mut entities, &bsp );
+        let mut entities = EntityDictionary::from_ent_txt( &normalise_entities( &ent_txt ) ).into_vec();
+        strip_invalid_brushents( &mut entities, &bsp )?;
+
+        if entities.is_empty()
+        {
+            bail!( "Entity file contains no entities; refusing to replace the map's entity lump with an empty one." );
+        }
+
         let mut out = EntityDictionary::to_txt( &entities );
+
+        if out.trim().is_empty()
+        {
+            bail!( "Entity output is empty after normalisation; refusing to write it." );
+        }
 
         if !out.ends_with( '\0' )
         {
             out.push( '\0' );
         }
 
-        bsp.replace_lump( LumpIdx::Entities, out.as_bytes() )?;
+        bsp.replace_lump( LumpType::Entities, out.as_bytes() )?;
 
         Ok( bsp )
     }
 }
-/// Normalises the entity text to a consistent format, fixing issues with brace nesting and alignment.
-pub(crate) fn normalise_entities(text: &str) -> String
+/// Rewrites entity text with consistent braces and one key/value pair per line.
+pub fn normalise_entities(text: &str) -> String
 {   // Pass 1: Structural normalisation (quote-aware brace handling)
     let mut struct_fixed = String::new();
     let mut in_quote = false;
@@ -517,10 +604,12 @@ pub(crate) fn normalise_entities(text: &str) -> String
 
     fixed
 }
-/// Strip out entities that reference non-existent brush models
-fn strip_invalid_brushents(entities: &mut Vec<EntityDictionary>, bsp: &BspFile)
+/// Removes entities whose `model` index does not exist in the BSP.
+fn strip_invalid_brushents(entities: &mut Vec<EntityDictionary>, bsp: &MapBinary) -> Result<()>
 {
-    let model_indices = bsp.slice_lump( LumpIdx::Models ).len() / 64;
+    let models = bsp.lump( LumpType::Models )?;
+    let model_indices = models.len() / bsp.model_record_size();
+
     entities.retain( |ent|
     {
         let Some( idx ) = ent.get_model_index()
@@ -538,74 +627,6 @@ fn strip_invalid_brushents(entities: &mut Vec<EntityDictionary>, bsp: &BspFile)
 
         false
     });
-}
-/// Runs entity normalisation operations on a BSP or ENT file.
-pub(crate) fn repair(bsporent_path: &Path) -> Result<()>
-{
-    match bsporent_path.extension().and_then( |ext| ext.to_str() )
-    {
-        Some( EXT_BSP ) =>
-        {
-            let bsp = BspFile::load( bsporent_path )?;
-            let ent_txt = normalise_entities( &ExtractTarget::Text.with( &bsp, None )? );
-            ImportSource::Text( ent_txt ).with( bsp )?.save()?;
-            println!( "Repaired entities → {bsporent_path:?}" );
-        }
-
-        Some( EXT_ENT ) | Some( EXT_POINT_ENT ) | Some( EXT_BRUSH_ENT ) =>
-        {
-            fs::write( bsporent_path, normalise_entities( &fs::read_to_string( bsporent_path )? ).as_bytes() )?;
-            println!( "Repaired entities → {bsporent_path:?}" );
-        }
-
-        Some( other_ext ) => bail!( "Invalid file type '{other_ext}'. Requires ENT/BSP." ),
-        None => bail!( "Cannot use folder. Must specify a ENT/BSP file." )
-    }
 
     Ok( () )
-}
-/// Decides automatically extraction/importation based on file type
-pub(crate) fn rip(bsporent_path: &Path) -> Result<()>
-{
-    if !bsporent_path.exists() 
-    {
-        bail!( "BSP rip: '{:?}' does not exist.", bsporent_path );
-    }
-
-    match bsporent_path.extension().and_then( |ext| ext.to_str() )
-    {
-        Some( EXT_BSP ) =>// Extract from BSP to ENT
-        {
-            let ent_path = bsporent_path.with_extension( EXT_ENT );// "level.bsp" -> "level.ent"
-            ExtractTarget::Single.with( &BspFile::load( bsporent_path )?, Some( &ent_path ) )?;
-            println!( "Extracted entities → {ent_path:?}" );
-
-            Ok( () )
-        }
-
-        Some( EXT_ENT ) =>// Import from ENT to BSP
-        {
-            let bsp_path = bsporent_path.with_extension( EXT_BSP );// "level.ent" -> "level.bsp"
-            ImportSource::Single( bsporent_path.to_path_buf() ).with( BspFile::load( &bsp_path )? )?.save()?;
-            println!( "Imported entities → {bsp_path:?}" );
-            fs::remove_file( bsporent_path )?;
-
-            Ok( () )
-        }
-
-        Some( EXT_POINT_ENT ) | Some( EXT_BRUSH_ENT ) =>// Import from .entp + .entm to BSP
-        {
-            let bsp_path = bsporent_path.with_extension( EXT_BSP );
-            ImportSource::Split( bsp_path.with_extension( "" ) ).with( BspFile::load( &bsp_path )? )?.save()?;
-            println!( "Imported split entities → {bsp_path:?}" );
-
-            fs::remove_file( bsp_path.with_extension( EXT_POINT_ENT ) )?;
-            fs::remove_file( bsp_path.with_extension( EXT_BRUSH_ENT ) )?;
-
-            Ok( () )
-        }
-
-        Some( other_ext ) => bail!( "Invalid file type '{other_ext}'. Requires ENT/BSP." ),
-        None => bail!( "Cannot use folder. Must specify a ENT/BSP file." )
-    }
 }

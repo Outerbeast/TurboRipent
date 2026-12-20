@@ -17,19 +17,9 @@ DEST="$(dirname "$0")"
 
 cp "target/release/$BIN_NAME" "$DEST"
 chmod 755 "$DEST/$BIN_NAME"
-cat > "$DEST/$BIN_NAME.desktop" << EOF
-[Desktop Entry]
-Name=$BIN_NAME
-Comment=BSP Entity ripping tool
-Exec=$BIN_NAME
-Terminal=true
-Type=Application
-Categories=Game;Utility;
-EOF
 
 sha256sum "$DEST/$BIN_NAME" > "$DEST/$BIN_NAME.sha256.txt"
 
 echo "Build complete. The executable is located at $DEST/$BIN_NAME"
-echo "Desktop entry is located at $DEST/$BIN_NAME.desktop"
-echo "Register it with: cp $BIN_NAME.desktop ~/.local/share/applications/"
+echo "Install it with: ./install.sh"
 cat "$DEST/$BIN_NAME.sha256.txt"

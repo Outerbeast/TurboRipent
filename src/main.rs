@@ -1,6 +1,6 @@
 /*
-	TurboRipent - TUI Frontend for Ripent
-	Version 2.1.0
+	TurboRipent - Entity ripping tool for GoldSrc BSPs
+	Version 2.2.0
 
 Copyright (C) 2025 Outerbeast
 This program is free software: you can redistribute it and/or modify
@@ -16,31 +16,78 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 */
-mod bsp;
-mod driver;
-mod exec;
-mod cli;
-mod prelude;
-mod utils;
-mod editor;
-#[cfg( test )] mod tests;
-
-pub(crate) const APPNAME: &str = env!( "CARGO_PKG_NAME" );
-
-fn main() -> std::process::ExitCode
+use std::
 {
-    if let Err( e ) = driver::run()
+    env,
+    io::
     {
-        eprintln!( "Application error: {e}.\nPress any key to exit..." );
-        std::io::Write::flush( &mut std::io::stdout() ).ok();
-        let _ = std::io::Read::read_exact( &mut std::io::stdin(), &mut[0] );
+        self,
+        Write,
+        stdout
+    },
+    ops::ControlFlow, process::ExitCode
+};
 
-        std::process::ExitCode::FAILURE
+use anyhow::Result;
+
+use crossterm::
+{
+    style::Stylize,
+    terminal
+};
+
+use dialoguer::console::Term;
+use turboripent::
+{
+    prelude::*,
+    utils
+};
+
+fn run() -> Result<ExitCode>
+{
+    crossterm::execute!( io::stdout(), terminal::SetTitle( APPNAME ) )?;
+    println!( "{}\nExtract and Import BSP entity data", APPNAME.on_green().bold().underline_white() );
+    // `get_args` offers every token to `Menu::from_str`: one that parses is an action, anything
+    // else is a path. Everything from here on - help, validation, dispatch and the flagless
+    // batch - belongs to `Menu::check_args`.
+    let ( flags, paths ) = utils::get_args::<Menu, _>( env::args_os().skip( 1 ) );
+
+    let Some( had_failures ) = Menu::check_args( &flags, &paths )?
+    else
+    {   // No arguments at all: the interactive menu is the only thing left to run.
+        while let ControlFlow::Continue( msg ) = Menu::show()
+        {
+            crossterm::execute!( io::stdout(), terminal::SetTitle( APPNAME ) )?;
+            println!( "{msg}\nPress any key to return..." );
+            let terminal = Term::stdout();
+            terminal.read_key()?;
+            terminal.clear_screen()?;
+        }
+
+        return Ok( ExitCode::SUCCESS );
+    };
+
+    Ok( if had_failures
+    {
+        ExitCode::FAILURE
     }
     else
     {
-        std::process::ExitCode::SUCCESS
-    }
+        ExitCode::SUCCESS
+    })
 }
 
-
+fn main() -> ExitCode
+{
+    match run()
+    {
+        Ok( code ) => code,
+        Err( e ) =>
+        {
+            Write::flush( &mut stdout() ).ok();
+            eprintln!( "Application error: {e}." );
+            
+            ExitCode::FAILURE
+        }
+    }
+}
